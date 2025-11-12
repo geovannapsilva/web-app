@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Queue Manager PWA - Gerenciador de Filas</title>
+    <!-- Configurações PWA Mínimas -->
+    <meta name="theme-color" content="#4F46E5">
+    <link rel="manifest" href="/manifest.json">
+    
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f9fc;
+            transition: all 0.3s ease;
+        }
+        /* Estilos específicos para a tela de TV */
+        .tv-display {
+            min-height: 100vh;
+            background-color: #111827; /* Fundo escuro */
+            color: white;
+        }
+        .tv-number {
+            font-size: 10rem;
+            line-height: 1;
+            font-weight: 800;
+            text-shadow: 0 4px 10px rgba(79, 70, 229, 0.5);
+            transition: all 0.5s ease-in-out;
+        }
+        .calling {
+            animation: pulse-call 2s infinite;
+        }
+        @keyframes pulse-call {
+            0%, 100% { transform: scale(1); opacity: 1; }
+            50% { transform: scale(1.03); opacity: 0.95; }
+        }
+        .container-tv {
+            max-width: 90vw; /* Ajuste para TV */
+        }
+        /* Estilos para o PWA Mobile */
+        .mobile-pwa {
+            max-width: 420px;
+            margin: auto;
+            min-height: 100vh;
+        }
+    </style>
+    
+    <!-- Firebase SDKs CDN -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, setPersistence, browserSessionPersistence } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, onSnapshot, collection, query, where, orderBy, setDoc, updateDoc, getDocs, addDoc, runTransaction, serverTimestamp, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Variáveis globais de ambiente (MANDATÓRIO USAR)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : { /* config mock */ };
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app, db, auth;
+        let userId = null;
+        let isAuthReady = false;
+
+        // Caminhos das coleções no Firestore
+        const QUEUE_COLLECTION_PATH = `/artifacts/${appId}/public/data/queue_entries`;
+        const STATS_DOC_PATH = `/artifacts/${appId}/public/data/queue_stats/metrics`;
+        
+        // --- Inicialização do Firebase ---
+        try {
+            setLogLevel('debug');
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+            window.db = db; // Expor para uso global no script
+
+            // Persistência de sessão para o Auth
+            await setPersistence(auth, browserSessionPersistence);
+        } catch(error) {
+            console.error("Erro na inicialização do Firebase:", error);
+            displayMessage("Erro ao inicializar o sistema. Tente novamente.", "error");
+        }
+
+        // --- Autenticação e Lógica de Setup ---
+        onAuthStateChanged(auth, async (user) => {
+            if (user) {
+                userId = user.uid;
+                console.log("Usuário autenticado:", userId);
+            } else {
+                console.log("Tentando login anônimo...");
+                try {
+                    if (initialAuthToken) {
+                        await signInWithCustomToken(auth, initialAuthToken);
+                        userId = auth.currentUser.uid;
+                    } else {
+                        await signInAnonymously(auth);
+                        userId = auth.currentUser.uid;
+                    }
+                } catch (error) {
+                    console.error("Erro na autenticação:", error);
+                    displayMessage("Falha na autenticação do usuário. Recarregue.", "error");
+                }
+            }
+            
+            // Uma vez que o userId e db estão definidos, o sistema está pronto.
+            isAuthReady = true;
+            window.isAuthReady = isAuthReady;
+            window.userId = userId;
+            setupRealtimeListeners();
+            // Tenta registrar o Service Worker após o setup
+            registerServiceWorker();
+        });
+
+        // --- Variáveis globais de controle de estado (exportadas para o script principal)
+        window.currentQueue = [];
+        window.myQueueEntry = null;
+        window.displayQueue = [];
+        window.meanWaitTime = 5; // Tempo médio de atendimento em minutos (base)
+
+        // --- Funções de Utilidade de UI ---
+        function displayMessage(message, type = 'info') {
+            const container = document.getElementById('message-container');
+            const color = type === 'error' ? 'bg-red-100 text-red-800' : type === 'success' ? 'bg-green-100 text-green-800' : 'bg-blue-100 text-blue-800';
+            container.innerHTML = `<div class="p-3 rounded-lg ${color} shadow-md mb-4">${message}</div>`;
+            container.style.display = 'block';
+            setTimeout(() => { container.style.display = 'none'; container.innerHTML = ''; }, 5000);
+        }
+        window.displayMessage = displayMessage; // Exportar
+
+        // --- Lógica de Fila e Realtime ---
+        
+        function setupRealtimeListeners() {
+            if (!isAuthReady || !db) return;
+
+            // Query principal da fila, ordenada por tempo de entrada
+            const q = query(
+                collection(db, QUEUE_COLLECTION_PATH),
+                orderBy("timestamp", "asc")
+            );
+
+            // Listener em tempo real para toda a fila
+            onSnapshot(q, (snapshot) => {
+                window.currentQueue = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                
+                // Atualizar ambas as vistas
+                updateUserQueueView();
+                updateTvDisplayView();
+            }, (error) => {
+                console.error("Erro ao obter dados em tempo real:", error);
+                displayMessage("Perda de conexão em tempo real. Tentando reconectar...", "error");
+            });
+
+            // Listener para estatísticas (tempo médio)
+            onSnapshot(doc(db, STATS_DOC_PATH), (docSnap) => {
+                if (docSnap.exists() && docSnap.data().avgTime) {
+                    // Atualiza o tempo médio, se disponível. 
+                    window.meanWaitTime = docSnap.data().avgTime; 
+                    // Atualiza a exibição do tempo médio na tela do usuário
+                    const timeEl = document.getElementById('current-mean-time');
+                    if(timeEl) timeEl.textContent = `${window.meanWaitTime} minutos`;
+                }
+            }, (error) => {
+                console.warn("Não foi possível carregar estatísticas de tempo:", error);
+            });
+        }
+
+        // --- Funções de Ação ---
+
+        // Função para calcular o próximo número disponível usando Transaction para atomicidade
+        async function getNextQueueNumber() {
+            try {
+                return await runTransaction(db, async (transaction) => {
+                    const statsRef = doc(db, STATS_DOC_PATH);
+                    const statsDoc = await transaction.get(statsRef);
+                    let nextNumber = 1;
+
+                    if (statsDoc.exists()) {
+                        nextNumber = (statsDoc.data().lastNumber || 0) + 1;
+                        transaction.update(statsRef, { lastNumber: nextNumber });
+                    } else {
+                        // Cria o documento de estatísticas se não existir
+                        transaction.set(statsRef, { lastNumber: nextNumber, totalServed: 0, avgTime: 5 });
+                    }
+                    return nextNumber;
+                });
+
+            } catch (e) {
+                console.error("Falha na transação de obtenção de número:", e);
+                displayMessage("Erro ao atribuir um número de fila. Tente novamente.", "error");
+                return null;
+            }
+        }
+        window.getNextQueueNumber = getNextQueueNumber; // Exportar
+
+        // Função para adicionar novo usuário à fila
+        window.joinQueue = async (firstName, lastName) => {
+            if (!isAuthReady || !userId) {
+                displayMessage("Sistema ainda não está pronto. Tente em instantes.", "error");
+                return false;
+            }
+            // Checa se o usuário já tem uma entrada ativa na fila (waiting ou calling)
+            if (window.currentQueue.some(e => e.userId === userId && e.status !== 'served')) {
+                const existingEntry = window.currentQueue.find(e => e.userId === userId && e.status !== 'served');
+                displayMessage(`Você já está na fila com o número ${existingEntry.number}.`, "info");
+                // Switch to mobile view if already in queue
+                document.getElementById('queue-view').classList.remove('hidden');
+                document.getElementById('landing-view').classList.add('hidden');
+                return false;
+            }
+
+            const number = await getNextQueueNumber();
+            if (!number) return false;
+
+            const newEntry = {
+                number,
+                firstName: firstName.trim(),
+                lastName: lastName.trim(),
+                status: 'waiting',
+                timestamp: Date.now(),
+                userId,
+            };
+
+            try {
+                const docRef = await addDoc(collection(db, QUEUE_COLLECTION_PATH), newEntry);
+                window.myQueueEntry = { id: docRef.id, ...newEntry };
+                displayMessage(`Você entrou na fila! Seu número é ${number}.`, "success");
+                
+                // Troca para a vista mobile
+                document.getElementById('queue-view').classList.remove('hidden');
+                document.getElementById('landing-view').classList.add('hidden');
+                document.getElementById('register-form').reset();
+                return true;
+            } catch (e) {
+                console.error("Erro ao adicionar à fila:", e);
+                displayMessage("Erro interno ao entrar na fila. Cheque o console.", "error");
+                return false;
+            }
+        };
+
+        // Função do Painel de TV: Chamar o próximo
+        window.callNext = async () => {
+            if (!isAuthReady || !db) return;
+
+            // Encontrar o primeiro 'waiting' (ordenado pelo timestamp, garantido pelo onSnapshot)
+            const nextInLine = window.currentQueue.find(e => e.status === 'waiting');
+            if (!nextInLine) {
+                displayMessage("Ninguém na fila de espera.", "info");
+                return;
+            }
+
+            try {
+                const docRef = doc(db, QUEUE_COLLECTION_PATH, nextInLine.id);
+                await updateDoc(docRef, { 
+                    status: 'calling', 
+                });
+                displayMessage(`Chamando número ${nextInLine.number} (${nextInLine.firstName}).`, "success");
+                // Tenta notificar o usuário (se tiver permissão)
+                notifyUser(nextInLine.userId, `É a sua vez! Número ${nextInLine.number} está sendo chamado.`);
+            } catch (e) {
+                console.error("Erro ao chamar o próximo:", e);
+                displayMessage("Erro ao tentar chamar o próximo.", "error");
+            }
+        };
+
+        // Função do Painel de TV: Finalizar atendimento
+        window.serveCurrent = async () => {
+            if (!isAuthReady || !db) return;
+
+            // Encontrar o primeiro 'calling' (se houver mais de um, finaliza o mais antigo)
+            const currentCalling = window.currentQueue.find(e => e.status === 'calling');
+            if (!currentCalling) {
+                displayMessage("Nenhum número em atendimento para finalizar.", "info");
+                return;
+            }
+
+            try {
+                const docRef = doc(db, QUEUE_COLLECTION_PATH, currentCalling.id);
+                // Marca como 'served' (atendido)
+                await updateDoc(docRef, { status: 'served' });
+                displayMessage(`Atendimento do número ${currentCalling.number} finalizado.`, "success");
+            } catch (e) {
+                console.error("Erro ao finalizar atendimento:", e);
+                displayMessage("Erro ao tentar finalizar atendimento.", "error");
+            }
+        };
+
+
+        // --- Renderização de Vistas ---
+
+        function updateUserQueueView() {
+            if (!isAuthReady) return;
+
+            // Encontrar o registro do usuário atual (se ele estiver waiting ou calling)
+            window.myQueueEntry = window.currentQueue.find(e => e.userId === userId && e.status !== 'served');
+            
+            const queueView = document.getElementById('queue-view');
+            
+            if (window.myQueueEntry) {
+                // 1. Atualizar informações específicas do usuário
+                document.getElementById('my-number').textContent = window.myQueueEntry.number;
+                
+                // Filtra apenas quem está waiting e calling (a fila ativa)
+                const activeQueue = window.currentQueue.filter(e => e.status !== 'served');
+                
+                // Calcular posição: Quantas pessoas estão na frente (com número menor)
+                const peopleAhead = activeQueue.filter(e => e.number < window.myQueueEntry.number).length;
+                const position = peopleAhead + 1; // Posição 1 é o primeiro
+                document.getElementById('my-position').textContent = position;
+
+                // Calcular tempo de espera (Tempo médio * Pessoas na frente)
+                const peopleWaitingAhead = activeQueue.filter(e => e.number < window.myQueueEntry.number && e.status === 'waiting').length;
+                const peopleCallingAhead = activeQueue.filter(e => e.number < window.myQueueEntry.number && e.status === 'calling').length;
+                // O tempo é baseado em quem está esperando + quem está sendo chamado (se houver)
+                const waitTime = (peopleWaitingAhead + peopleCallingAhead) * window.meanWaitTime; 
+
+                document.getElementById('wait-time').textContent = `${waitTime} min`;
+
+                // Status visual
+                const statusEl = document.getElementById('my-status');
+                statusEl.textContent = window.myQueueEntry.status === 'calling' ? 'Em Chamada!' : 'Aguardando';
+                statusEl.className = `font-extrabold text-xl p-2 rounded-lg ${window.myQueueEntry.status === 'calling' ? 'bg-indigo-600 text-white animate-pulse' : 'bg-yellow-100 text-yellow-800'}`;
+                
+                // Exibir a vista do status e esconder o form de registro
+                document.getElementById('status-section').classList.remove('hidden');
+                document.getElementById('register-form-section').classList.add('hidden');
+                
+            } else if (queueView && !queueView.classList.contains('hidden')) {
+                // Usuário não está na fila ativa (ou foi atendido). Mostrar form de registro.
+                 document.getElementById('status-section').classList.add('hidden');
+                 document.getElementById('register-form-section').classList.remove('hidden');
+            }
+        }
+        
+        function updateTvDisplayView() {
+            const displayView = document.getElementById('display-view');
+            if (displayView.classList.contains('hidden')) return;
+
+            const calling = window.currentQueue.filter(e => e.status === 'calling');
+            const waiting = window.currentQueue.filter(e => e.status === 'waiting');
+            
+            // --- Números em Atendimento ---
+            const callingNumbers = document.getElementById('calling-numbers');
+            callingNumbers.innerHTML = '';
+
+            if (calling.length > 0) {
+                calling.forEach(item => {
+                    const li = document.createElement('li');
+                    li.className = 'my-4 p-6 bg-indigo-700 rounded-2xl shadow-2xl calling';
+                    // Exibir nome e inicial do sobrenome
+                    li.innerHTML = `<span class="text-4xl font-light text-indigo-200 block">Número</span><span class="tv-number">${item.number}</span><span class="text-2xl font-semibold block mt-2">Chamando: ${item.firstName} ${item.lastName.charAt(0)}.</span>`;
+                    callingNumbers.appendChild(li);
+                });
+            } else {
+                callingNumbers.innerHTML = '<li class="text-4xl text-gray-400 mt-10">Nenhum número em atendimento no momento.</li>';
+            }
+
+            // --- Fila de Espera (Próximos) ---
+            const waitingList = document.getElementById('waiting-list');
+            waitingList.innerHTML = '';
+            
+            if (waiting.length > 0) {
+                // Mostra os 5 próximos da fila de espera
+                waiting.slice(0, 5).forEach(item => { 
+                    const li = document.createElement('li');
+                    li.className = 'text-3xl p-3 border-b border-gray-700 font-semibold';
+                    li.textContent = `Aguardando: ${item.number} - ${item.firstName} ${item.lastName.charAt(0)}.`;
+                    waitingList.appendChild(li);
+                });
+            } else {
+                 waitingList.innerHTML = '<li class="text-xl text-gray-500 p-3">Fila de espera vazia.</li>';
+            }
+            
+            // Atualiza métricas
+            document.getElementById('display-avg-time').textContent = window.meanWaitTime;
+            document.getElementById('display-total-waiting').textContent = waiting.length;
+
+        }
+
+        // --- Service Worker e Notificações (Registro) ---
+        function registerServiceWorker() {
+            // Em uma implementação real, o arquivo service-worker.js seria carregado separadamente
+            if ('serviceWorker' in navigator) {
+                navigator.serviceWorker.register('/service-worker.js', { scope: '/' })
+                    .then(registration => {
+                        console.log('Service Worker registrado com sucesso:', registration.scope);
+                        window.serviceWorkerRegistration = registration;
+                        requestNotificationPermission();
+                    })
+                    .catch(error => {
+                        console.error('Falha no registro do Service Worker:', error);
+                    });
+            }
+        }
+
+        function requestNotificationPermission() {
+            if ('Notification' in window && Notification.permission !== 'granted') {
+                Notification.requestPermission().then(permission => {
+                    if (permission === 'granted') {
+                        console.log("Permissão de Notificação concedida.");
+                    } else {
+                        console.warn("Permissão de Notificação negada.");
+                    }
+                });
+            }
+        }
+        
+        function notifyUser(targetUserId, message) {
+            // Notificação local para o usuário que está sendo chamado (via alteração de status)
+            if (userId === targetUserId && 'Notification' in window && Notification.permission === 'granted') {
+                new Notification('Queue Manager', {
+                    body: message,
+                    icon: 'https://placehold.co/192x192/4F46E5/ffffff?text=Q',
+                    vibrate: [200, 100, 200]
+                });
+            }
+        }
+        window.notifyUser = notifyUser;
+
+    </script>
+</head>
+<body class="selection:bg-indigo-200 selection:text-indigo-900">
+
+    <!-- Mensagens de Feedback -->
+    <div id="message-container" class="fixed top-0 left-0 right-0 z-50 p-4" style="display:none;"></div>
+
+    <!-- 1. Landing View / Escolha de Modo (Simula o acesso via QR Code ou link) -->
+    <div id="landing-view" class="mobile-pwa flex flex-col items-center justify-center min-h-screen p-6 text-center bg-gray-50">
+        <div class="bg-white p-8 rounded-xl shadow-2xl w-full max-w-md">
+            <h1 class="text-4xl font-extrabold text-indigo-700 mb-2">Queue Manager</h1>
+            <p class="text-lg text-gray-500 mb-8">Gerenciamento de Filas Inteligente</p>
+            
+            <div class="space-y-6">
+                <!-- Botão Principal para Usuário (Simula o QR Code) -->
+                <button 
+                    id="open-queue-btn" 
+                    class="w-full py-4 px-6 bg-indigo-600 text-white font-bold text-xl rounded-xl shadow-lg hover:bg-indigo-700 transition duration-300 transform hover:scale-[1.02] active:scale-95"
+                    onclick="document.getElementById('landing-view').classList.add('hidden'); document.getElementById('queue-view').classList.remove('hidden'); requestNotificationPermission();"
+                >
+                    Entrar na Fila
+                </button>
+
+                <div class="relative flex items-center">
+                    <div class="flex-grow border-t border-gray-300"></div>
+                    <span class="flex-shrink mx-4 text-gray-400">ou</span>
+                    <div class="flex-grow border-t border-gray-300"></div>
+                </div>
+
+                <!-- Link para o Display de TV (Acesso de Admin) -->
+                <button 
+                    class="w-full py-3 px-6 text-indigo-600 bg-indigo-50 border border-indigo-200 font-semibold rounded-xl hover:bg-indigo-100 transition duration-300 active:scale-95"
+                    onclick="document.getElementById('landing-view').classList.add('hidden'); document.getElementById('display-view').classList.remove('hidden');"
+                >
+                    Abrir Painel de TV
+                </button>
+            </div>
+            
+            <p class="mt-8 text-sm text-gray-400">ID do Usuário: <span class="font-mono text-xs" id="display-user-id">Carregando...</span></p>
+            <script>
+                // Atualiza o display do ID do usuário após autenticação
+                const checkAuthAndDisplayId = setInterval(() => {
+                    if (window.userId) {
+                        document.getElementById('display-user-id').textContent = window.userId;
+                        clearInterval(checkAuthAndDisplayId);
+                    } else if (window.isAuthReady) {
+                        document.getElementById('display-user-id').textContent = 'Anônimo';
+                        clearInterval(checkAuthAndDisplayId);
+                    }
+                }, 100);
+            </script>
+        </div>
+    </div>
+
+    <!-- 2. PWA Mobile (Visão do Usuário) -->
+    <div id="queue-view" class="mobile-pwa hidden bg-gray-50">
+        <header class="bg-white shadow-md p-4 flex justify-between items-center sticky top-0 z-10">
+            <h2 class="text-2xl font-bold text-indigo-600">Minha Fila</h2>
+            <button class="text-sm text-gray-500 hover:text-indigo-600" onclick="document.getElementById('landing-view').classList.remove('hidden'); document.getElementById('queue-view').classList.add('hidden');">
+                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-6 h-6 inline-block align-middle">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M9.75 9.75l4.5 4.5m0-4.5l-4.5 4.5M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                </svg>
+            </button>
+        </header>
+
+        <main class="p-4">
+             <!-- Seção de Cadastro (Visível se não estiver na fila) -->
+            <section id="register-form-section" class="bg-white p-6 rounded-xl shadow-lg mt-4">
+                <h3 class="text-xl font-semibold text-gray-700 mb-4">Entre na Fila</h3>
+                <form id="register-form" onsubmit="event.preventDefault(); handleJoinQueue();">
+                    <div class="mb-4">
+                        <label for="first-name" class="block text-sm font-medium text-gray-600">Primeiro Nome</label>
+                        <input type="text" id="first-name" required class="mt-1 block w-full border-gray-300 rounded-lg shadow-sm p-3 focus:ring-indigo-500 focus:border-indigo-500">
+                    </div>
+                    <div class="mb-6">
+                        <label for="last-name" class="block text-sm font-medium text-gray-600">Sobrenome</label>
+                        <input type="text" id="last-name" required class="mt-1 block w-full border-gray-300 rounded-lg shadow-sm p-3 focus:ring-indigo-500 focus:border-indigo-500">
+                    </div>
+                    <button type="submit" id="join-queue-submit" class="w-full py-3 bg-indigo-600 text-white font-bold rounded-xl shadow-md hover:bg-indigo-700 transition duration-300">
+                        <span id="submit-text">Confirmar Entrada</span>
+                        <svg id="submit-loading" class="animate-spin h-5 w-5 text-white inline-block ml-2 hidden" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                    </button>
+                </form>
+            </section>
+
+            <!-- Seção de Status (Visível se estiver na fila) -->
+            <section id="status-section" class="hidden">
+                <div class="bg-white p-6 rounded-xl shadow-lg mt-4 text-center">
+                    <h3 class="text-2xl font-light text-gray-500 mb-2">Seu Número</h3>
+                    <p id="my-number" class="text-7xl font-extrabold text-indigo-600">--</p>
+                    <div id="my-status" class="mt-4 font-extrabold text-xl p-2 rounded-lg bg-yellow-100 text-yellow-800">Aguardando</div>
+                </div>
+
+                <div class="grid grid-cols-2 gap-4 mt-4">
+                    <!-- Posição na Fila -->
+                    <div class="bg-white p-4 rounded-xl shadow-lg text-center">
+                        <p class="text-sm text-gray-500">Sua Posição</p>
+                        <p id="my-position" class="text-4xl font-bold text-gray-800 mt-1">--</p>
+                        <p class="text-xs text-gray-400 mt-1">(pessoas à frente + você)</p>
+                    </div>
+
+                    <!-- Tempo Estimado -->
+                    <div class="bg-white p-4 rounded-xl shadow-lg text-center">
+                        <p class="text-sm text-gray-500">Tempo Estimado</p>
+                        <p id="wait-time" class="text-4xl font-bold text-gray-800 mt-1">-- min</p>
+                        <p class="text-xs text-gray-400 mt-1">Atualizado em tempo real</p>
+                    </div>
+                </div>
+
+                <div class="mt-6 p-4 text-center text-sm text-gray-500 bg-gray-100 rounded-xl">
+                    <p>O tempo médio de atendimento é de <span id="current-mean-time" class="font-semibold text-indigo-600">5 minutos</span>. </p>
+                    <p>Fique de olho e ative as notificações! </p>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <!-- 3. TV Display (Visão da Recepção) -->
+    <div id="display-view" class="tv-display hidden p-8">
+        <header class="flex justify-between items-center border-b pb-4 mb-8 border-gray-800">
+            <h1 class="text-5xl font-extrabold text-indigo-400">Painel de Atendimento</h1>
+             <button class="text-lg text-gray-400 hover:text-white" onclick="document.getElementById('landing-view').classList.remove('hidden'); document.getElementById('display-view').classList.add('hidden'); displayMessage('Acesso ao Painel de TV Fechado.', 'info');">
+                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-6 h-6 inline-block align-middle mr-1">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>Fechar
+            </button>
+        </header>
+
+        <div class="grid grid-cols-3 gap-8 container-tv mx-auto">
+            <!-- Coluna 1: Em Atendimento (Maior Destaque) -->
+            <div class="col-span-2">
+                <h2 class="text-3xl font-bold mb-4 text-white">EM ATENDIMENTO</h2>
+                <ul id="calling-numbers" class="space-y-4">
+                    <!-- Números serão injetados aqui via JS -->
+                </ul>
+            </div>
+
+            <!-- Coluna 2: Próximos na Fila e Controles -->
+            <div>
+                <!-- Próximos na Fila -->
+                <div class="bg-gray-800 p-6 rounded-xl shadow-2xl mb-8">
+                    <h2 class="text-2xl font-bold mb-4 text-indigo-400 border-b border-gray-700 pb-2">PRÓXIMOS</h2>
+                    <ul id="waiting-list" class="divide-y divide-gray-700">
+                        <!-- Próximos 5 serão injetados aqui -->
+                    </ul>
+                </div>
+                
+                <!-- Controles de Admin -->
+                <div class="bg-gray-800 p-6 rounded-xl shadow-2xl space-y-4">
+                    <h2 class="text-2xl font-bold mb-4 text-indigo-400">Controles</h2>
+                    <button 
+                        class="w-full py-4 bg-green-600 text-white font-bold rounded-xl shadow-lg hover:bg-green-700 transition duration-300 transform active:scale-95"
+                        onclick="window.callNext()"
+                    >
+                        Chamar Próximo
+                    </button>
+                    <button 
+                        class="w-full py-4 bg-indigo-600 text-white font-bold rounded-xl shadow-lg hover:bg-indigo-700 transition duration-300 transform active:scale-95"
+                        onclick="window.serveCurrent()"
+                    >
+                        Atender/Finalizar Chamado
+                    </button>
+                </div>
+                
+                <!-- Métricas -->
+                <div class="mt-6 text-sm text-center text-gray-500">
+                    Total na Espera: <span id="display-total-waiting" class="text-white font-semibold">0</span> | 
+                    Tempo Médio: <span id="display-avg-time" class="text-white font-semibold">5</span> min
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Script de Interação do Frontend -->
+    <script>
+        // Função do Form de Cadastro
+        async function handleJoinQueue() {
+            const firstName = document.getElementById('first-name').value;
+            const lastName = document.getElementById('last-name').value;
+            const submitBtn = document.getElementById('join-queue-submit');
+            const submitText = document.getElementById('submit-text');
+            const submitLoading = document.getElementById('submit-loading');
+
+            submitBtn.disabled = true;
+            submitText.classList.add('hidden');
+            submitLoading.classList.remove('hidden');
+
+            const success = await window.joinQueue(firstName, lastName);
+            
+            submitBtn.disabled = false;
+            submitText.classList.remove('hidden');
+            submitLoading.classList.add('hidden');
+        }
+
+        // --- Inicialização do App (Chamada Global) ---
+        // O `onAuthStateChanged` na seção <script type="module"> já chama setupRealtimeListeners()
+        // e registerServiceWorker() após a autenticação.
+
+        // Mapeamento da navegação inicial ao carregar
+        window.onload = () => {
+             // Esconde a tela de TV por padrão, mostra landing
+            document.getElementById('display-view').classList.add('hidden');
+            document.getElementById('queue-view').classList.add('hidden');
+            document.getElementById('landing-view').classList.remove('hidden');
+        };
+
+        // Simulação do Service Worker Manifest (para fins de demonstração PWA)
+        // Em produção, o manifest.json estaria em um arquivo separado e o service-worker.js também.
+    </script>
+</body>
+</html>
